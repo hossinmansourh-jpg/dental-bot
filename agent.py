@@ -3,24 +3,26 @@ from google import genai
 import time
 import json
 import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
+from flask import Flask
 
-# دالة لفتح منفذ وهمي لإرضاء Render
-def run_dummy_server():
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"Bot is running")
+# ==========================================
+# 1. إعداد Flask (لإرضاء خادم Render)
+# ==========================================
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "Bot is running successfully", 200
+
+def run_flask():
+    # Render يمرر المنفذ عبر متغير البيئة PORT
     port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(('0.0.0.0', port), Handler)
-    server.serve_forever()
+    app.run(host='0.0.0.0', port=port)
 
-# تشغيل المنفذ في خيط منفصل
-threading.Thread(target=run_dummy_server, daemon=True).start()
-
-# قراءة المفاتيح من إعدادات الخادم (Render)
+# ==========================================
+# 2. المفاتيح والإعدادات
+# ==========================================
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 DOCTOR_CHAT_ID = os.environ.get("DOCTOR_CHAT_ID")
@@ -28,10 +30,12 @@ DOCTOR_CHAT_ID = os.environ.get("DOCTOR_CHAT_ID")
 client = genai.Client(api_key=GEMINI_API_KEY)
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
-# 2. إدارة الذاكرة (قاعدة البيانات)
 DB_FILE = "appointments.json"
 ALL_SLOTS = ["4:00", "4:30", "5:00", "5:30", "6:00", "6:30", "7:00", "7:30", "8:00", "8:30"]
 
+# ==========================================
+# 3. دوال قاعدة البيانات (الذاكرة)
+# ==========================================
 def load_db():
     if not os.path.exists(DB_FILE):
         return {}
@@ -42,16 +46,20 @@ def save_db(data):
     with open(DB_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=4)
 
-# 3. أوامر الطبيب (مسح المواعيد)
+# ==========================================
+# 4. أوامر الطبيب
+# ==========================================
 @bot.message_handler(commands=['reset'])
 def reset_schedule(message):
     if str(message.chat.id) == str(DOCTOR_CHAT_ID):
-        save_db({}) # حفظ ملف فارغ
+        save_db({})
         bot.reply_to(message, "✅ تم مسح جميع المواعيد بنجاح. العيادة فارغة الآن.")
     else:
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
-# 4. التعامل مع رسائل المرضى
+# ==========================================
+# 5. التعامل مع رسائل المرضى
+# ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
     bot.send_chat_action(message.chat.id, 'typing')
@@ -59,7 +67,6 @@ def handle_message(message):
     db = load_db()
     available = [slot for slot in ALL_SLOTS if slot not in db]
     
-    # تجهيز التعليمات مع الأوقات المتاحة
     system_prompt = f"""
 أنت مساعد عيادة أسنان ذكي. الأوقات المتاحة للطبيب اليوم هي: {available}.
 إذا طلب المريض الحجز، اعرض عليه هذه الأوقات المتاحة فقط.
@@ -80,25 +87,21 @@ def handle_message(message):
             )
             response_text = response.text
             break
-        except Exception:
+        except Exception as e:
+            print(f"فشل {model_name}: {e}")
             time.sleep(0.5)
             continue
     
     if response_text:
-        # إرسال الرد للمريض
         bot.reply_to(message, response_text)
         
-        # البحث عن الكلمة المفتاحية لحفظ الحجز
         if "[BOOK_SLOT:" in response_text:
             try:
-                # استخراج الوقت من النص
                 slot_time = response_text.split("[BOOK_SLOT:")[1].split("]")[0].strip()
                 
-                # حفظ الحجز في الملف
                 db[slot_time] = {"patient": message.text, "chat_id": message.chat.id}
                 save_db(db)
                 
-                # إرسال إشعار للطبيب
                 alert = f"🔔 طلب حجز جديد!\nالوقت: {slot_time}\nرسالة المريض: {message.text}\nرقم حساب المريض: {message.chat.id}"
                 bot.send_message(DOCTOR_CHAT_ID, alert)
             except Exception as e:
@@ -106,9 +109,18 @@ def handle_message(message):
     else:
         bot.reply_to(message, "الخدمة مزدحمة حاليًا، يرجى المحاولة لاحقًا.")
 
+# ==========================================
+# 6. التشغيل الرئيسي (Flask + Bot)
+# ==========================================
 print("البوت يعمل الآن...")
+
+# تشغيل Flask في خيط منفصل (حتى لا يتوقف البوت)
+threading.Thread(target=run_flask, daemon=True).start()
+
+# تشغيل البوت (Polling) في الخيط الرئيسي
 while True:
     try:
         bot.infinity_polling(timeout=5, long_polling_timeout=3, skip_pending=True)
-    except Exception:
+    except Exception as e:
+        print(f"انقطع الاتصال ({e})... جاري إعادة المحاولة...")
         time.sleep(3)

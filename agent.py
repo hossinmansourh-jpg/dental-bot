@@ -3,6 +3,22 @@ from google import genai
 import time
 import json
 import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+
+# دالة لفتح منفذ وهمي لإرضاء Render
+def run_dummy_server():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"Bot is running")
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(('0.0.0.0', port), Handler)
+    server.serve_forever()
+
+# تشغيل المنفذ في خيط منفصل
+threading.Thread(target=run_dummy_server, daemon=True).start()
 
 # قراءة المفاتيح من إعدادات الخادم (Render)
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")

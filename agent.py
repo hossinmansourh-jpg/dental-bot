@@ -46,6 +46,7 @@ bot = telebot.TeleBot(TELEGRAM_TOKEN)
 DB_FILE = "appointments.json"
 ALL_SLOTS = ["4:00", "4:30", "5:00", "5:30", "6:00", "6:30", "7:00", "7:30", "8:00", "8:30"]
 
+# الذاكرة المؤقتة للمحادثات
 user_histories = {}
 
 # ==========================================
@@ -73,27 +74,26 @@ def reset_schedule(message):
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 6. التعامل مع رسائل المرضى (مع الذاكرة)
+# 6. التعامل مع رسائل المرضى
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
     user_id = message.chat.id
     
-    # --- فحص ساعات العمل ---
+    # --- فحص ساعات العمل (بتوقيت سوريا GMT+3) ---
     syria_tz = timezone(timedelta(hours=3))
     now = datetime.now(syria_tz)
     current_hour = now.hour
     
     if current_hour < 16 or current_hour >= 21:
-        bot.reply_to(message, "عذراً، العيادة مغلقة حالياً. أوقات العمل من الساعة 4 عصراً حتى 9 مساءً.")
-        return
+        bot.reply_to(message, "عذراً، العيادة مغلقة حالياً. أوقات العمل من الساعة 4 عصراً حتى 9 مساءً. يرجى مراسلتنا في وقت لاحق.")
+        return 
 
     bot.send_chat_action(user_id, 'typing')
     
     db = load_db()
     available = [slot for slot in ALL_SLOTS if slot not in db]
     
-    # تم تحسين التعليمات هنا
     system_prompt = f"""
 أنت مساعد عيادة أسنان ذكي وودود.
 الأوقات المتاحة للطبيب اليوم هي: {available}.
@@ -103,10 +103,10 @@ def handle_message(message):
 2. إذا طلب المريض الحجز أو عرضت عليه الأوقات، اعرض الأوقات المتاحة **بشكل عمودي** (كل وقت في سطر منفصل)، ولا تكتبها في سطر واحد أو بين أقواس.
 3. إذا اختار المريض وقتاً، تأكد أنه ضمن القائمة.
 4. إذا أعطاك المريض (اسمه، رقم هاتفه، والوقت)، اشكره وقل له: "تم تسجيل طلبك مؤقتاً وسيتواصل الطبيب للتأكيد." ثم اكتب في سطر جديد الكلمة المفتاحية: [BOOK_SLOT: الوقت]
-لا تقدم استشارات طبية.
+5. لا تقدم استشارات طبية.
 """
 
-    # --- إدارة الذاكرة ---
+    # --- إدارة الذاكرة (حفظ سجل المريض) ---
     if user_id not in user_histories:
         user_histories[user_id] = []
     
@@ -117,7 +117,8 @@ def handle_message(message):
         
     full_conversation = "\n".join(user_histories[user_id])
 
-    models_to_try = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-flash-lite']
+    # --- التعديل الأخير: زيادة وقت الانتظار وإضافة موديل رابع ---
+    models_to_try = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-pro']
     response_text = None
     
     for model_name in models_to_try:
@@ -129,7 +130,7 @@ def handle_message(message):
             response_text = response.text
             break
         except Exception:
-            time.sleep(0.5)
+            time.sleep(1) # زيادة وقت الانتظار إلى ثانية واحدة
             continue
     
     if response_text:

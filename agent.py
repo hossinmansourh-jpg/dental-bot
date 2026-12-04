@@ -1,4 +1,5 @@
 import telebot
+from telebot import types
 from google import genai
 import time
 import json
@@ -74,11 +75,16 @@ def reset_schedule(message):
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 6. المحرك الرئيسي
+# 6. المحرك الرئيسي (للمرضى)
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
     user_id = message.chat.id
+    
+    # إذا كان الطبيب هو من يرسل، لا نعالجها كحجز مريض
+    if str(user_id) == str(DOCTOR_CHAT_ID):
+        return
+
     text = message.text.strip()
     
     # فحص ساعات العمل
@@ -97,38 +103,31 @@ def handle_message(message):
 
     state = user_states[user_id]
 
-    # [الخطوة 1]: الترحيب
     if state["step"] == "start":
         slots_text = "\n".join(available) 
         bot.reply_to(message, f"أهلاً بك في عيادة الأسنان! 🦷\nالأوقات المتاحة اليوم:\n\n{slots_text}\n\nيرجى اختيار وقت وإرساله (مثال: 7:00)، وتزويدنا باسمك ورقم هاتفك.")
         state["step"] = "waiting_all"
         return
 
-    # [الخطوة 2]: استخراج البيانات
     if state["step"] == "waiting_all":
         time_selected_now = False
 
-        # 1. استخراج رقم الهاتف
         if not state["phone"] and re.search(r'\d{7,}', text):
             phone_match = re.search(r'\d{7,}', text)
             state["phone"] = phone_match.group()
             text = text.replace(state["phone"], "").strip() 
 
-        # 2. استخراج الوقت (بشكل صارم)
         if not state["time"]:
-            # إذا كتب المريض رقماً فقط (مثل 8)، نبحث عن الوقت المطابق (8:00)
             if text.isdigit() and len(text) <= 2:
                 matched_slot = f"{text}:00"
                 if matched_slot in available:
                     state["time"] = matched_slot
                     time_selected_now = True
-                    text = "" # مسح النص لأنه كان وقتاً
+                    text = "" 
                 else:
-                    # الوقت المطلوب محجوز
                     bot.reply_to(message, f"عذراً، الساعة {matched_slot} محجوزة بالفعل.\n\nالأوقات المتاحة:\n" + "\n".join(available) + "\n\nيرجى اختيار وقت آخر.")
-                    return # يتوقف هنا ولا يكمل
+                    return 
             else:
-                # إذا كتب الوقت بصيغة كاملة (مثل 8:00 أو 8.00)
                 for slot in available:
                     if slot in text or slot.replace(":", ".") in text:
                         state["time"] = slot
@@ -136,26 +135,31 @@ def handle_message(message):
                         text = text.replace(slot, "").replace(slot.replace(":", "."), "").strip()
                         break
 
-        # 3. استخراج الاسم
         if not state["name"] and len(text) > 2:
             if text not in ["مرحبا", "الو", "اهلا", "أهلا", "بدي احجز"]:
                 state["name"] = text
 
-        # [الخطوة 3]: اتخاذ القرار
+        # --- إتمام الحجز ---
         if state["name"] and state["phone"] and state["time"]:
             slot_time = state["time"]
             db[slot_time] = {"patient": state["name"], "phone": state["phone"], "chat_id": user_id}
             save_db(db)
             
+            # إرسال إشعار للطبيب مع أزرار
             alert = f"🔔 طلب حجز جديد!\nالاسم: {state['name']}\nالهاتف: {state['phone']}\nالوقت: {slot_time}"
-            bot.send_message(DOCTOR_CHAT_ID, alert)
             
-            bot.reply_to(message, f"✅ شكراً لك {state['name']}!\nتم تسجيل حجزك بنجاح في الساعة {slot_time}.\nسيتواصل معك الطبيب للتأكيد.")
+            markup = types.InlineKeyboardMarkup()
+            btn_confirm = types.InlineKeyboardButton("✅ تأكيد الموعد", callback_data=f"confirm_{slot_time}_{user_id}")
+            btn_cancel = types.InlineKeyboardButton("❌ إلغاء الموعد", callback_data=f"cancel_{slot_time}_{user_id}")
+            markup.add(btn_confirm, btn_cancel)
+            
+            bot.send_message(DOCTOR_CHAT_ID, alert, reply_markup=markup)
+            
+            bot.reply_to(message, f"✅ شكراً لك {state['name']}!\nتم تسجيل حجزك مؤقتاً في الساعة {slot_time}.\nبانتظار تأكيد الطبيب.")
             
             del user_states[user_id]
             return
 
-        # طلب الناقص
         missing = []
         if not state["name"]: missing.append("الاسم")
         if not state["phone"]: missing.append("رقم الهاتف")
@@ -172,7 +176,6 @@ def handle_message(message):
         if missing:
             reply += f"لإتمام الحجز، ما زلنا بحاجة إلى: {'، '.join(missing)}."
         
-        # إذا كان لا يزال بحاجة لوقت (ولم يختره الآن)، نعرض الأوقات المتاحة
         if not state["time"]:
             slots_text = "\n".join(available)
             reply += f"\n\nالأوقات المتاحة:\n{slots_text}"
@@ -180,7 +183,35 @@ def handle_message(message):
         bot.reply_to(message, reply)
 
 # ==========================================
-# 7. التشغيل الرئيسي
+# 7. التفاعل مع أزرار الطبيب
+# ==========================================
+@bot.callback_query_handler(func=lambda call: True)
+def callback_handler(call):
+    # التأكد أن الذي ضغط الزر هو الطبيب
+    if str(call.from_user.id) != str(DOCTOR_CHAT_ID):
+        bot.answer_callback_query(call.id, "عذراً، هذا الزر مخصص للطبيب فقط.")
+        return
+
+    action, slot_time, patient_id = call.data.split("_")
+    db = load_db()
+
+    if action == "confirm":
+        # إبلاغ المريض بالتأكيد
+        bot.send_message(patient_id, f"✅ تم تأكيد موعدك من قبل الطبيب للساعة {slot_time}. ننتظرك!")
+        bot.edit_message_text(f"✅ تم تأكيد موعد المريض للساعة {slot_time}.", call.message.chat.id, call.message.message_id)
+        
+    elif action == "cancel":
+        # حذف الموعد من قاعدة البيانات
+        if slot_time in db:
+            del db[slot_time]
+            save_db(db)
+        
+        # إبلاغ المريض بالإلغاء
+        bot.send_message(patient_id, f"❌ عذراً، تم إلغاء موعدك للساعة {slot_time} من قبل الطبيب. يرجى مراسلتنا لاختيار وقت آخر.")
+        bot.edit_message_text(f"❌ تم إلغاء الموعد للساعة {slot_time}، وتحرير الوقت للمرضى الآخرين.", call.message.chat.id, call.message.message_id)
+
+# ==========================================
+# 8. التشغيل الرئيسي
 # ==========================================
 print("البوت يعمل الآن...")
 

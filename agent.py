@@ -7,9 +7,10 @@ import threading
 import requests
 from flask import Flask
 from datetime import datetime, timezone, timedelta
+import re
 
 # ==========================================
-# 1. إعداد Flask (لإرضاء Render)
+# 1. إعداد Flask
 # ==========================================
 app = Flask(__name__)
 
@@ -46,8 +47,8 @@ bot = telebot.TeleBot(TELEGRAM_TOKEN)
 DB_FILE = "appointments.json"
 ALL_SLOTS = ["4:00", "4:30", "5:00", "5:30", "6:00", "6:30", "7:00", "7:30", "8:00", "8:30"]
 
-user_histories = {}
-user_states = {} # لتذكر حالة المريض (هل اختار الوقت؟)
+# --- آلة الحالة ---
+user_states = {} 
 
 # ==========================================
 # 4. دوال قاعدة البيانات
@@ -74,127 +75,91 @@ def reset_schedule(message):
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 6. التعامل مع رسائل المرضى
+# 6. المحرك الرئيسي
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
     user_id = message.chat.id
     text = message.text.strip()
     
-    # --- فحص ساعات العمل ---
+    # فحص ساعات العمل
     syria_tz = timezone(timedelta(hours=3))
     now = datetime.now(syria_tz)
-    current_hour = now.hour
-    
-    if current_hour < 16 or current_hour >= 21:
+    if now.hour < 16 or now.hour >= 21:
         bot.reply_to(message, "عذراً، العيادة مغلقة حالياً. أوقات العمل من الساعة 4 عصراً حتى 9 مساءً.")
         return
 
     bot.send_chat_action(user_id, 'typing')
-    
     db = load_db()
     available = [slot for slot in ALL_SLOTS if slot not in db]
     
-    if user_id not in user_histories:
-        user_histories[user_id] = []
     if user_id not in user_states:
-        user_states[user_id] = {"time": None, "name": None, "phone": None}
+        user_states[user_id] = {"name": None, "phone": None, "time": None, "step": "start"}
 
-    # --- 1. معالجة الأوقات (تبسيط "7" إلى "7:00") ---
-    # إذا كتب المريض رقماً فقط، نصلحه قبل إرساله لجوجل
-    if text.isdigit() and len(text) <= 2:
-        # نبحث عن الوقت المطابق في القائمة
-        matched_slot = next((s for s in available if s.startswith(text + ":")), None)
-        if matched_slot:
-            text = matched_slot # نرسل "7:00" بدلاً من "7"
+    state = user_states[user_id]
 
-    # --- 2. معالجة رقم الهاتف ---
-    # إذا كتب المريض رقماً طويلاً (7 خانات أو أكثر)، نعتبره رقم هاتف
-    if text.isdigit() and len(text) >= 7:
-        user_states[user_id]["phone"] = text
-        # إذا كان قد اختار وقتاً واسمه معروف، نحجز فوراً
-        if user_states[user_id]["time"] and user_states[user_id]["name"]:
-            slot_time = user_states[user_id]["time"]
-            db[slot_time] = {"patient": user_states[user_id]["name"], "phone": text, "chat_id": user_id}
+    # [الخطوة 1]: الترحيب وعرض الأوقات عمودياً
+    if state["step"] == "start":
+        slots_text = "\n".join(available) # هذا السطر يضمن العرض العمودي
+        bot.reply_to(message, f"أهلاً بك في عيادة الأسنان! 🦷\nالأوقات المتاحة اليوم:\n\n{slots_text}\n\nيرجى اختيار وقت وإرساله (مثال: 7:00)، وتزويدنا باسمك ورقم هاتفك.")
+        state["step"] = "waiting_all"
+        return
+
+    # [الخطوة 2]: استخراج البيانات برمجياً
+    if state["step"] == "waiting_all":
+        
+        # 1. استخراج رقم الهاتف (7 خانات أو أكثر)
+        if not state["phone"] and re.search(r'\d{7,}', text):
+            phone_match = re.search(r'\d{7,}', text)
+            state["phone"] = phone_match.group()
+            text = text.replace(state["phone"], "").strip() 
+
+        # 2. استخراج الوقت
+        if not state["time"]:
+            for slot in available:
+                slot_short = slot.split(":")[0]
+                if slot in text or slot_short in text or slot.replace(":", ".") in text:
+                    state["time"] = slot
+                    text = text.replace(slot, "").replace(slot_short, "").replace(slot.replace(":", "."), "").strip()
+                    break
+
+        # 3. استخراج الاسم
+        if not state["name"] and len(text) > 2:
+            if text not in ["مرحبا", "الو", "اهلا", "أهلا", "بدي احجز"]:
+                state["name"] = text
+
+        # [الخطوة 3]: اتخاذ القرار
+        if state["name"] and state["phone"] and state["time"]:
+            slot_time = state["time"]
+            db[slot_time] = {"patient": state["name"], "phone": state["phone"], "chat_id": user_id}
             save_db(db)
-            bot.reply_to(message, f"✅ شكراً لك {user_states[user_id]['name']}! تم تسجيل حجزك الساعة {slot_time}. سيتواصل معك الطبيب للتأكيد.")
             
-            alert = f"🔔 طلب حجز جديد!\nالاسم: {user_states[user_id]['name']}\nالهاتف: {text}\nالوقت: {slot_time}"
+            alert = f"🔔 طلب حجز جديد!\nالاسم: {state['name']}\nالهاتف: {state['phone']}\nالوقت: {slot_time}"
             bot.send_message(DOCTOR_CHAT_ID, alert)
             
-            user_states[user_id] = {"time": None, "name": None, "phone": None} # تصفير الحالة
-            user_histories[user_id] = []
+            bot.reply_to(message, f"✅ شكراً لك {state['name']}!\nتم تسجيل حجزك بنجاح في الساعة {slot_time}.\nسيتواصل معك الطبيب للتأكيد.")
+            
+            del user_states[user_id]
             return
 
-    # إذا كتب اسماً (ليس رقماً)، نحفظه
-    if not text.isdigit() and len(text) > 2 and not user_states[user_id]["name"]:
-        user_states[user_id]["name"] = text
-
-    # --- 3. التعليمات لجوجل ---
-    system_prompt = f"""
-أنت مساعد عيادة أسنان ذكي وودود.
-الأوقات المتاحة: {available}.
-
-حالة المريض الحالية:
-- هل اختار الوقت؟ {user_states[user_id]['time']}
-- هل أعطى اسمه؟ {user_states[user_id]['name']}
-- هل أعطى رقم هاتفه؟ {user_states[user_id]['phone']}
-
-قواعد صارمة:
-1. إذا كان لديك بالفعل الوقت أو الاسم أو الهاتف في "حالة المريض"، **لا تطلبه مرة أخرى أبداً**. اكتفِ بالمعلومات الناقصة فقط.
-2. إذا اختار المريض وقتاً صحيحاً، حدث حالة المريض (سأفعل ذلك في الكود، لكن قل له "ممتاز").
-3. إذا أكمل كل البيانات، قل له: "تم تسجيل طلبك مؤقتاً وسيتواصل الطبيب للتأكيد." ثم اكتب: [BOOK_SLOT: الوقت]
-لا تقدم استشارات طبية.
-"""
-
-    user_histories[user_id].append(f"المريض: {text}")
-    if len(user_histories[user_id]) > 6:
-        user_histories[user_id] = user_histories[user_id][-6:]
+        # طلب الناقص
+        missing = []
+        if not state["name"]: missing.append("الاسم")
+        if not state["phone"]: missing.append("رقم الهاتف")
+        if not state["time"]: missing.append("الوقت (من القائمة المتاحة)")
         
-    full_conversation = "\n".join(user_histories[user_id])
+        reply = "شكراً لك. "
+        if state["name"]:
+            reply = f"أهلاً {state['name']}. "
+        
+        reply += f"لإتمام الحجز، ما زلنا بحاجة إلى: {'، '.join(missing)}."
+        
+        if not state["time"]:
+            # عرض الأوقات عمودياً مرة أخرى عند الطلب
+            slots_text = "\n".join(available)
+            reply += f"\n\nالأوقات المتاحة:\n{slots_text}"
 
-    models_to_try = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-pro']
-    response_text = None
-    
-    for model_name in models_to_try:
-        try:
-            response = client.models.generate_content(
-                model=model_name, 
-                contents=f"{system_prompt}\n\nسجل المحادثة:\n{full_conversation}\n\nالمساعد:"
-            )
-            response_text = response.text
-            break
-        except Exception:
-            time.sleep(1)
-            continue
-    
-    if response_text:
-        user_histories[user_id].append(f"المساعد: {response_text}")
-        
-        # تحديث حالة الوقت إذا اختاره
-        for slot in available:
-            if slot in text:
-                user_states[user_id]["time"] = slot
-                break
-                
-        clean_reply = response_text.split("[BOOK_SLOT:")[0].strip()
-        bot.reply_to(message, clean_reply)
-        
-        if "[BOOK_SLOT:" in response_text:
-            try:
-                slot_time = response_text.split("[BOOK_SLOT:")[1].split("]")[0].strip()
-                db[slot_time] = {"patient": user_states[user_id]['name'], "phone": user_states[user_id]['phone'], "chat_id": user_id}
-                save_db(db)
-                
-                alert = f"🔔 طلب حجز جديد!\nالاسم: {user_states[user_id]['name']}\nالهاتف: {user_states[user_id]['phone']}\nالوقت: {slot_time}"
-                bot.send_message(DOCTOR_CHAT_ID, alert)
-                
-                user_states[user_id] = {"time": None, "name": None, "phone": None}
-                user_histories[user_id] = []
-            except Exception as e:
-                print(f"خطأ في حفظ الحجز: {e}")
-    else:
-        bot.reply_to(message, "الخدمة مزدحمة حاليًا، يرجى المحاولة لاحقًا.")
+        bot.reply_to(message, reply)
 
 # ==========================================
 # 7. التشغيل الرئيسي

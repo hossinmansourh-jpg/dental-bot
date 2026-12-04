@@ -25,7 +25,6 @@ def run_flask():
 # 2. الإيقاظ الذاتي (لمنع Render من النوم)
 # ==========================================
 def keep_alive():
-    # الرابط الخاص بك
     url = "https://dental-bot-wdt4.onrender.com" 
     while True:
         try:
@@ -46,6 +45,9 @@ bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
 DB_FILE = "appointments.json"
 ALL_SLOTS = ["4:00", "4:30", "5:00", "5:30", "6:00", "6:30", "7:00", "7:30", "8:00", "8:30"]
+
+# --- الذاكرة المؤقتة للمحادثات (هذا هو الحل السحري) ---
+user_histories = {}
 
 # ==========================================
 # 4. دوال قاعدة البيانات
@@ -76,16 +78,18 @@ def reset_schedule(message):
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
-    # --- فحص ساعات العمل (بتوقيت سوريا GMT+3) ---
+    user_id = message.chat.id
+    
+    # --- فحص ساعات العمل ---
     syria_tz = timezone(timedelta(hours=3))
     now = datetime.now(syria_tz)
     current_hour = now.hour
     
     if current_hour < 16 or current_hour >= 21:
-        bot.reply_to(message, "عذراً، العيادة مغلقة حالياً. أوقات العمل من الساعة 4 عصراً حتى 9 مساءً. يرجى مراسلتنا في وقت لاحق.")
-        return 
+        bot.reply_to(message, "عذراً، العيادة مغلقة حالياً. أوقات العمل من الساعة 4 عصراً حتى 9 مساءً.")
+        return
 
-    bot.send_chat_action(message.chat.id, 'typing')
+    bot.send_chat_action(user_id, 'typing')
     
     db = load_db()
     available = [slot for slot in ALL_SLOTS if slot not in db]
@@ -93,26 +97,24 @@ def handle_message(message):
     system_prompt = f"""
 أنت مساعد عيادة أسنان ذكي وودود.
 الأوقات المتاحة للطبيب اليوم هي: {available}.
-إذا طلب المريض الحجز، اعرض عليه الأوقات المتاحة بشكل جميل ومرتب (مثل: 4:00، 4:30، 5:00)، ولا تكتب الأقواس أو الفواصل الإنجليزية.
-إذا اختار المريض وقتاً، تأكد أنه ضمن القائمة المتاحة.
-إذا كتب المريض رقماً فقط (مثل 8) أو استخدم فاصلة (مثل 7,00 أو 7.00)، افترض أنه يقصد الوقت الصحيح (8:00 أو 7:00).
-إذا أعطاك المريض (اسمه، رقم هاتفه، والوقت من القائمة المتاحة)، اشكره وقل له: "تم تسجيل طلبك مؤقتاً وسيتواصل الطبيب للتأكيد." ثم اكتب في سطر جديد الكلمة المفتاحية: [BOOK_SLOT: الوقت]
-مثال: [BOOK_SLOT: 7:00]
+إذا طلب المريض الحجز، اعرض عليه الأوقات المتاحة بشكل جميل ومرتب.
+إذا اختار المريض وقتاً، تأكد أنه ضمن القائمة.
+إذا أعطاك المريض (اسمه، رقم هاتفه، والوقت)، اشكره وقل له: "تم تسجيل طلبك مؤقتاً وسيتواصل الطبيب للتأكيد." ثم اكتب في سطر جديد الكلمة المفتاحية: [BOOK_SLOT: الوقت]
 لا تقدم استشارات طبية.
 """
 
-    # --- إضافة الذاكرة (سحب آخر 5 رسائل) ---
-    history = []
-    try:
-        past_messages = bot.get_history(chat_id=message.chat.id, limit=5)
-        for msg in past_messages:
-            if msg.text:
-                role = "المريض" if msg.from_user.id != bot.get_me().id else "المساعد"
-                history.append(f"{role}: {msg.text}")
-    except Exception as e:
-        print(f"لا يمكن جلب السجل: {e}")
-
-    full_conversation = "\n".join(history) + f"\nالمريض: {message.text}"
+    # --- إدارة الذاكرة (حفظ سجل المريض) ---
+    if user_id not in user_histories:
+        user_histories[user_id] = []
+    
+    # إضافة رسالة المريض الحالية إلى السجل
+    user_histories[user_id].append(f"المريض: {message.text}")
+    
+    # الاحتفاظ بآخر 6 رسائل فقط (لتوفير الذاكرة)
+    if len(user_histories[user_id]) > 6:
+        user_histories[user_id] = user_histories[user_id][-6:]
+        
+    full_conversation = "\n".join(user_histories[user_id])
 
     models_to_try = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-flash-lite']
     response_text = None
@@ -130,15 +132,22 @@ def handle_message(message):
             continue
     
     if response_text:
+        # إضافة رد البوت إلى السجل
+        user_histories[user_id].append(f"المساعد: {response_text}")
+        
         clean_reply = response_text.split("[BOOK_SLOT:")[0].strip()
         bot.reply_to(message, clean_reply)
         
         if "[BOOK_SLOT:" in response_text:
             try:
                 slot_time = response_text.split("[BOOK_SLOT:")[1].split("]")[0].strip()
-                db[slot_time] = {"patient": message.text, "chat_id": message.chat.id}
+                db[slot_time] = {"patient": message.text, "chat_id": user_id}
                 save_db(db)
-                alert = f"🔔 طلب حجز جديد!\nالوقت: {slot_time}\nرسالة المريض: {message.text}\nرقم حساب المريض: {message.chat.id}"
+                
+                # مسح ذاكرة المريض بعد نجاح الحجز (ليبدأ من جديد في المستقبل)
+                user_histories[user_id] = [] 
+                
+                alert = f"🔔 طلب حجز جديد!\nالوقت: {slot_time}\nرسالة المريض: {message.text}\nرقم حساب المريض: {user_id}"
                 bot.send_message(DOCTOR_CHAT_ID, alert)
             except Exception as e:
                 print(f"خطأ في حفظ الحجز: {e}")

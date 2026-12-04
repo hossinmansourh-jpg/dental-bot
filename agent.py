@@ -47,7 +47,6 @@ bot = telebot.TeleBot(TELEGRAM_TOKEN)
 DB_FILE = "appointments.json"
 ALL_SLOTS = ["4:00", "4:30", "5:00", "5:30", "6:00", "6:30", "7:00", "7:30", "8:00", "8:30"]
 
-# --- آلة الحالة ---
 user_states = {} 
 
 # ==========================================
@@ -98,30 +97,44 @@ def handle_message(message):
 
     state = user_states[user_id]
 
-    # [الخطوة 1]: الترحيب وعرض الأوقات عمودياً
+    # [الخطوة 1]: الترحيب
     if state["step"] == "start":
-        slots_text = "\n".join(available) # هذا السطر يضمن العرض العمودي
+        slots_text = "\n".join(available) 
         bot.reply_to(message, f"أهلاً بك في عيادة الأسنان! 🦷\nالأوقات المتاحة اليوم:\n\n{slots_text}\n\nيرجى اختيار وقت وإرساله (مثال: 7:00)، وتزويدنا باسمك ورقم هاتفك.")
         state["step"] = "waiting_all"
         return
 
-    # [الخطوة 2]: استخراج البيانات برمجياً
+    # [الخطوة 2]: استخراج البيانات
     if state["step"] == "waiting_all":
-        
-        # 1. استخراج رقم الهاتف (7 خانات أو أكثر)
+        time_selected_now = False
+
+        # 1. استخراج رقم الهاتف
         if not state["phone"] and re.search(r'\d{7,}', text):
             phone_match = re.search(r'\d{7,}', text)
             state["phone"] = phone_match.group()
             text = text.replace(state["phone"], "").strip() 
 
-        # 2. استخراج الوقت
+        # 2. استخراج الوقت (بشكل صارم)
         if not state["time"]:
-            for slot in available:
-                slot_short = slot.split(":")[0]
-                if slot in text or slot_short in text or slot.replace(":", ".") in text:
-                    state["time"] = slot
-                    text = text.replace(slot, "").replace(slot_short, "").replace(slot.replace(":", "."), "").strip()
-                    break
+            # إذا كتب المريض رقماً فقط (مثل 8)، نبحث عن الوقت المطابق (8:00)
+            if text.isdigit() and len(text) <= 2:
+                matched_slot = f"{text}:00"
+                if matched_slot in available:
+                    state["time"] = matched_slot
+                    time_selected_now = True
+                    text = "" # مسح النص لأنه كان وقتاً
+                else:
+                    # الوقت المطلوب محجوز
+                    bot.reply_to(message, f"عذراً، الساعة {matched_slot} محجوزة بالفعل.\n\nالأوقات المتاحة:\n" + "\n".join(available) + "\n\nيرجى اختيار وقت آخر.")
+                    return # يتوقف هنا ولا يكمل
+            else:
+                # إذا كتب الوقت بصيغة كاملة (مثل 8:00 أو 8.00)
+                for slot in available:
+                    if slot in text or slot.replace(":", ".") in text:
+                        state["time"] = slot
+                        time_selected_now = True
+                        text = text.replace(slot, "").replace(slot.replace(":", "."), "").strip()
+                        break
 
         # 3. استخراج الاسم
         if not state["name"] and len(text) > 2:
@@ -146,16 +159,21 @@ def handle_message(message):
         missing = []
         if not state["name"]: missing.append("الاسم")
         if not state["phone"]: missing.append("رقم الهاتف")
-        if not state["time"]: missing.append("الوقت (من القائمة المتاحة)")
+        if not state["time"]: missing.append("الوقت")
         
-        reply = "شكراً لك. "
-        if state["name"]:
+        reply = ""
+        if time_selected_now:
+            reply = f"ممتاز! لقد اخترت الساعة {state['time']}. "
+        elif state["name"]:
             reply = f"أهلاً {state['name']}. "
+        else:
+            reply = "شكراً لك. "
+
+        if missing:
+            reply += f"لإتمام الحجز، ما زلنا بحاجة إلى: {'، '.join(missing)}."
         
-        reply += f"لإتمام الحجز، ما زلنا بحاجة إلى: {'، '.join(missing)}."
-        
+        # إذا كان لا يزال بحاجة لوقت (ولم يختره الآن)، نعرض الأوقات المتاحة
         if not state["time"]:
-            # عرض الأوقات عمودياً مرة أخرى عند الطلب
             slots_text = "\n".join(available)
             reply += f"\n\nالأوقات المتاحة:\n{slots_text}"
 

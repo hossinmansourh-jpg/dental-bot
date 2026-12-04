@@ -25,7 +25,7 @@ def run_flask():
 # 2. الإيقاظ الذاتي (لمنع Render من النوم)
 # ==========================================
 def keep_alive():
-    # الرابط الخاص بك مثبت هنا
+    # الرابط الخاص بك
     url = "https://dental-bot-wdt4.onrender.com" 
     while True:
         try:
@@ -96,6 +96,7 @@ def handle_message(message):
 أنت مساعد عيادة أسنان ذكي. الأوقات المتاحة للطبيب اليوم هي: {available}.
 إذا طلب المريض الحجز، اعرض عليه هذه الأوقات المتاحة فقط.
 إذا اختار المريض وقتاً، تأكد أنه ضمن القائمة المتاحة.
+إذا كتب المريض رقماً فقط (مثل 8)، افترض أنه يقصد (8:00).
 إذا أعطاك المريض (اسمه، رقم هاتفه، والوقت من القائمة المتاحة)، اشكره وقل له: "تم تسجيل طلبك مؤقتاً وسيتواصل الطبيب للتأكيد." ثم اكتب في سطر جديد الكلمة المفتاحية: [BOOK_SLOT: الوقت]
 مثال: [BOOK_SLOT: 5:30]
 لا تقدم استشارات طبية.
@@ -117,7 +118,13 @@ def handle_message(message):
             continue
     
     if response_text:
-        bot.reply_to(message, response_text)
+        # --- إخفاء الكلمة المفتاحية عن المريض قبل إرسال الرد ---
+        clean_reply = response_text.split("[BOOK_SLOT:")[0].strip()
+        
+        # إرسال الرد النظيف للمريض
+        bot.reply_to(message, clean_reply)
+        
+        # --- حفظ الحجز في الخلفية وإرسال إشعار للطبيب ---
         if "[BOOK_SLOT:" in response_text:
             try:
                 slot_time = response_text.split("[BOOK_SLOT:")[1].split("]")[0].strip()

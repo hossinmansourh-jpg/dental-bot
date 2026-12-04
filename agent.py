@@ -4,24 +4,38 @@ import time
 import json
 import os
 import threading
+import requests
 from flask import Flask
+from datetime import datetime, timezone, timedelta
 
 # ==========================================
-# 1. إعداد Flask (لإرضاء خادم Render)
+# 1. إعداد Flask (لإرضاء Render)
 # ==========================================
 app = Flask(__name__)
 
 @app.route('/')
 def home():
-    return "Bot is running successfully", 200
+    return "Bot is running", 200
 
 def run_flask():
-    # Render يمرر المنفذ عبر متغير البيئة PORT
     port = int(os.environ.get("PORT", 10000))
     app.run(host='0.0.0.0', port=port)
 
 # ==========================================
-# 2. المفاتيح والإعدادات
+# 2. الإيقاظ الذاتي (لمنع Render من النوم)
+# ==========================================
+def keep_alive():
+    # الرابط الخاص بك مثبت هنا
+    url = "https://dental-bot-wdt4.onrender.com" 
+    while True:
+        try:
+            requests.get(url, timeout=10)
+        except Exception:
+            pass
+        time.sleep(600) # يرسل إشارة كل 10 دقائق
+
+# ==========================================
+# 3. المفاتيح والإعدادات
 # ==========================================
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
@@ -34,7 +48,7 @@ DB_FILE = "appointments.json"
 ALL_SLOTS = ["4:00", "4:30", "5:00", "5:30", "6:00", "6:30", "7:00", "7:30", "8:00", "8:30"]
 
 # ==========================================
-# 3. دوال قاعدة البيانات (الذاكرة)
+# 4. دوال قاعدة البيانات
 # ==========================================
 def load_db():
     if not os.path.exists(DB_FILE):
@@ -47,21 +61,32 @@ def save_db(data):
         json.dump(data, f, ensure_ascii=False, indent=4)
 
 # ==========================================
-# 4. أوامر الطبيب
+# 5. أوامر الطبيب
 # ==========================================
 @bot.message_handler(commands=['reset'])
 def reset_schedule(message):
     if str(message.chat.id) == str(DOCTOR_CHAT_ID):
         save_db({})
-        bot.reply_to(message, "✅ تم مسح جميع المواعيد بنجاح. العيادة فارغة الآن.")
+        bot.reply_to(message, "✅ تم مسح جميع المواعيد بنجاح.")
     else:
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 5. التعامل مع رسائل المرضى
+# 6. التعامل مع رسائل المرضى
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
+    # --- فحص ساعات العمل (بتوقيت سوريا GMT+3) ---
+    syria_tz = timezone(timedelta(hours=3))
+    now = datetime.now(syria_tz)
+    current_hour = now.hour
+    
+    # العيادة تعمل من 4 عصراً (16) حتى 9 مساءً (21)
+    if current_hour < 16 or current_hour >= 21:
+        bot.reply_to(message, "عذراً، العيادة مغلقة حالياً. أوقات العمل من الساعة 4 عصراً حتى 9 مساءً. يرجى مراسلتنا في وقت لاحق.")
+        return # يتوقف هنا ولا يكمل لباقي الكود
+
+    # --- إذا كنا داخل ساعات العمل ---
     bot.send_chat_action(message.chat.id, 'typing')
     
     db = load_db()
@@ -87,21 +112,17 @@ def handle_message(message):
             )
             response_text = response.text
             break
-        except Exception as e:
-            print(f"فشل {model_name}: {e}")
+        except Exception:
             time.sleep(0.5)
             continue
     
     if response_text:
         bot.reply_to(message, response_text)
-        
         if "[BOOK_SLOT:" in response_text:
             try:
                 slot_time = response_text.split("[BOOK_SLOT:")[1].split("]")[0].strip()
-                
                 db[slot_time] = {"patient": message.text, "chat_id": message.chat.id}
                 save_db(db)
-                
                 alert = f"🔔 طلب حجز جديد!\nالوقت: {slot_time}\nرسالة المريض: {message.text}\nرقم حساب المريض: {message.chat.id}"
                 bot.send_message(DOCTOR_CHAT_ID, alert)
             except Exception as e:
@@ -110,17 +131,19 @@ def handle_message(message):
         bot.reply_to(message, "الخدمة مزدحمة حاليًا، يرجى المحاولة لاحقًا.")
 
 # ==========================================
-# 6. التشغيل الرئيسي (Flask + Bot)
+# 7. التشغيل الرئيسي
 # ==========================================
 print("البوت يعمل الآن...")
 
-# تشغيل Flask في خيط منفصل (حتى لا يتوقف البوت)
+# تشغيل الإيقاظ الذاتي
+threading.Thread(target=keep_alive, daemon=True).start()
+# تشغيل Flask
 threading.Thread(target=run_flask, daemon=True).start()
 
-# تشغيل البوت (Polling) في الخيط الرئيسي
+# تشغيل البوت
 while True:
     try:
         bot.infinity_polling(timeout=5, long_polling_timeout=3, skip_pending=True)
     except Exception as e:
-        print(f"انقطع الاتصال ({e})... جاري إعادة المحاولة...")
+        print(f"انقطع الاتصال... إعادة المحاولة")
         time.sleep(3)

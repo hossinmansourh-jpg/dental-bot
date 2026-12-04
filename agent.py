@@ -32,7 +32,7 @@ def keep_alive():
             requests.get(url, timeout=10)
         except Exception:
             pass
-        time.sleep(600) # يرسل إشارة كل 10 دقائق
+        time.sleep(600) 
 
 # ==========================================
 # 3. المفاتيح والإعدادات
@@ -72,7 +72,7 @@ def reset_schedule(message):
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 6. التعامل مع رسائل المرضى
+# 6. التعامل مع رسائل المرضى (مع الذاكرة)
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
@@ -81,18 +81,15 @@ def handle_message(message):
     now = datetime.now(syria_tz)
     current_hour = now.hour
     
-    # العيادة تعمل من 4 عصراً (16) حتى 9 مساءً (21)
     if current_hour < 16 or current_hour >= 21:
         bot.reply_to(message, "عذراً، العيادة مغلقة حالياً. أوقات العمل من الساعة 4 عصراً حتى 9 مساءً. يرجى مراسلتنا في وقت لاحق.")
-        return # يتوقف هنا ولا يكمل لباقي الكود
+        return 
 
-    # --- إذا كنا داخل ساعات العمل ---
     bot.send_chat_action(message.chat.id, 'typing')
     
     db = load_db()
     available = [slot for slot in ALL_SLOTS if slot not in db]
     
-    # تم تحسين التعليمات هنا
     system_prompt = f"""
 أنت مساعد عيادة أسنان ذكي وودود.
 الأوقات المتاحة للطبيب اليوم هي: {available}.
@@ -103,7 +100,20 @@ def handle_message(message):
 مثال: [BOOK_SLOT: 7:00]
 لا تقدم استشارات طبية.
 """
-    
+
+    # --- إضافة الذاكرة (سحب آخر 5 رسائل) ---
+    history = []
+    try:
+        past_messages = bot.get_history(chat_id=message.chat.id, limit=5)
+        for msg in past_messages:
+            if msg.text:
+                role = "المريض" if msg.from_user.id != bot.get_me().id else "المساعد"
+                history.append(f"{role}: {msg.text}")
+    except Exception as e:
+        print(f"لا يمكن جلب السجل: {e}")
+
+    full_conversation = "\n".join(history) + f"\nالمريض: {message.text}"
+
     models_to_try = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-flash-lite']
     response_text = None
     
@@ -111,7 +121,7 @@ def handle_message(message):
         try:
             response = client.models.generate_content(
                 model=model_name, 
-                contents=f"{system_prompt}\n\nرسالة المريض: {message.text}"
+                contents=f"{system_prompt}\n\nسجل المحادثة:\n{full_conversation}\n\nالمساعد:"
             )
             response_text = response.text
             break
@@ -120,13 +130,9 @@ def handle_message(message):
             continue
     
     if response_text:
-        # --- إخفاء الكلمة المفتاحية عن المريض قبل إرسال الرد ---
         clean_reply = response_text.split("[BOOK_SLOT:")[0].strip()
-        
-        # إرسال الرد النظيف للمريض
         bot.reply_to(message, clean_reply)
         
-        # --- حفظ الحجز في الخلفية وإرسال إشعار للطبيب ---
         if "[BOOK_SLOT:" in response_text:
             try:
                 slot_time = response_text.split("[BOOK_SLOT:")[1].split("]")[0].strip()
@@ -144,12 +150,9 @@ def handle_message(message):
 # ==========================================
 print("البوت يعمل الآن...")
 
-# تشغيل الإيقاظ الذاتي
 threading.Thread(target=keep_alive, daemon=True).start()
-# تشغيل Flask
 threading.Thread(target=run_flask, daemon=True).start()
 
-# تشغيل البوت
 while True:
     try:
         bot.infinity_polling(timeout=5, long_polling_timeout=3, skip_pending=True)

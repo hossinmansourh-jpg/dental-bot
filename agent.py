@@ -64,7 +64,48 @@ def save_db(data):
         json.dump(data, f, ensure_ascii=False, indent=4)
 
 # ==========================================
-# 5. أوامر الطبيب
+# 5. ميزة التذكير التلقائي (الخيط الخلفي)
+# ==========================================
+def reminder_loop():
+    while True:
+        try:
+            syria_tz = timezone(timedelta(hours=3))
+            now = datetime.now(syria_tz)
+            
+            db = load_db()
+            updated = False
+            
+            for slot, data in db.items():
+                # تخطي إذا كان قد تم التذكير مسبقاً
+                if data.get("reminded", False):
+                    continue
+                
+                # تحويل الوقت المحفوظ (مثل 7:00) إلى كائن تاريخ
+                hour, minute = map(int, slot.split(':'))
+                appointment_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                
+                # حساب الفرق بالدقائق
+                diff_minutes = (appointment_time - now).total_seconds() / 60
+                
+                # إذا كان الموعد سيحين خلال ساعة (بين 55 و 60 دقيقة)
+                if 55 <= diff_minutes <= 60:
+                    try:
+                        bot.send_message(data['chat_id'], f"⏰ تذكير: موعدك في عيادة الأسنان بعد ساعة (الساعة {slot}). ننتظرك!")
+                        db[slot]['reminded'] = True
+                        updated = True
+                    except Exception as e:
+                        print(f"فشل إرسال التذكير: {e}")
+                        
+            if updated:
+                save_db(db)
+                
+        except Exception as e:
+            print(f"خطأ في التذكير: {e}")
+            
+        time.sleep(300) # يفحص كل 5 دقائق
+
+# ==========================================
+# 6. أوامر الطبيب
 # ==========================================
 @bot.message_handler(commands=['reset'])
 def reset_schedule(message):
@@ -75,13 +116,12 @@ def reset_schedule(message):
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 6. المحرك الرئيسي (للمرضى)
+# 7. المحرك الرئيسي (للمرضى)
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
     user_id = message.chat.id
     
-    # إذا كان الطبيب هو من يرسل، لا نعالجها كحجز مريض
     if str(user_id) == str(DOCTOR_CHAT_ID):
         return
 
@@ -139,13 +179,11 @@ def handle_message(message):
             if text not in ["مرحبا", "الو", "اهلا", "أهلا", "بدي احجز"]:
                 state["name"] = text
 
-        # --- إتمام الحجز ---
         if state["name"] and state["phone"] and state["time"]:
             slot_time = state["time"]
-            db[slot_time] = {"patient": state["name"], "phone": state["phone"], "chat_id": user_id}
+            db[slot_time] = {"patient": state["name"], "phone": state["phone"], "chat_id": user_id, "reminded": False}
             save_db(db)
             
-            # إرسال إشعار للطبيب مع أزرار
             alert = f"🔔 طلب حجز جديد!\nالاسم: {state['name']}\nالهاتف: {state['phone']}\nالوقت: {slot_time}"
             
             markup = types.InlineKeyboardMarkup()
@@ -183,11 +221,10 @@ def handle_message(message):
         bot.reply_to(message, reply)
 
 # ==========================================
-# 7. التفاعل مع أزرار الطبيب
+# 8. التفاعل مع أزرار الطبيب
 # ==========================================
 @bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
-    # التأكد أن الذي ضغط الزر هو الطبيب
     if str(call.from_user.id) != str(DOCTOR_CHAT_ID):
         bot.answer_callback_query(call.id, "عذراً، هذا الزر مخصص للطبيب فقط.")
         return
@@ -196,28 +233,30 @@ def callback_handler(call):
     db = load_db()
 
     if action == "confirm":
-        # إبلاغ المريض بالتأكيد
         bot.send_message(patient_id, f"✅ تم تأكيد موعدك من قبل الطبيب للساعة {slot_time}. ننتظرك!")
         bot.edit_message_text(f"✅ تم تأكيد موعد المريض للساعة {slot_time}.", call.message.chat.id, call.message.message_id)
         
     elif action == "cancel":
-        # حذف الموعد من قاعدة البيانات
         if slot_time in db:
             del db[slot_time]
             save_db(db)
         
-        # إبلاغ المريض بالإلغاء
         bot.send_message(patient_id, f"❌ عذراً، تم إلغاء موعدك للساعة {slot_time} من قبل الطبيب. يرجى مراسلتنا لاختيار وقت آخر.")
         bot.edit_message_text(f"❌ تم إلغاء الموعد للساعة {slot_time}، وتحرير الوقت للمرضى الآخرين.", call.message.chat.id, call.message.message_id)
 
 # ==========================================
-# 8. التشغيل الرئيسي
+# 9. التشغيل الرئيسي
 # ==========================================
 print("البوت يعمل الآن...")
 
+# تشغيل الإيقاظ الذاتي
 threading.Thread(target=keep_alive, daemon=True).start()
+# تشغيل Flask
 threading.Thread(target=run_flask, daemon=True).start()
+# تشغيل ميزة التذكير التلقائي
+threading.Thread(target=reminder_loop, daemon=True).start()
 
+# تشغيل البوت
 while True:
     try:
         bot.infinity_polling(timeout=5, long_polling_timeout=3, skip_pending=True)

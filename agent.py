@@ -1,6 +1,7 @@
 import telebot
 from telebot import types
 from google import genai
+from google.genai import types as genai_types
 import time
 import json
 import os
@@ -88,12 +89,12 @@ def reminder_loop():
                         db[slot]['reminded'] = True
                         updated = True
                     except Exception as e:
-                        print(f"فشل إرسال التذكير: {e}")
+                        pass
                         
             if updated:
                 save_db(db)
         except Exception as e:
-            print(f"خطأ في التذكير: {e}")
+            pass
         time.sleep(300) 
 
 # ==========================================
@@ -108,7 +109,7 @@ def reset_schedule(message):
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 7. دالة معالجة الرسائل الصوتية (جديدة)
+# 7. دالة معالجة الرسائل الصوتية
 # ==========================================
 @bot.message_handler(content_types=['voice'])
 def handle_voice(message):
@@ -120,44 +121,33 @@ def handle_voice(message):
     bot.reply_to(message, "🎤 جاري الاستماع لرسالتك الصوتية...")
 
     try:
-        # 1. تحميل الملف الصوتي من تيليغرام
         file_info = bot.get_file(message.voice.file_id)
         downloaded_file = bot.download_file(file_info.file_path)
         
-        # 2. حفظ الملف مؤقتاً
-        voice_path = f"voice_{user_id}.ogg"
-        with open(voice_path, 'wb') as new_file:
-            new_file.write(downloaded_file)
-
-        # 3. رفع الملف إلى جوجل لتحويله إلى نص
-        # ملاحظة: المكتبة الجديدة genai تدعم رفع الملفات
-        uploaded_file = client.files.upload(file=voice_path)
+        audio_part = genai_types.Part.from_bytes(
+            data=downloaded_file,
+            mime_type='audio/ogg'
+        )
         
-        # 4. طلب من جوجل تفريغ النص
         response = client.models.generate_content(
             model='gemini-1.5-flash',
-            contents=["قم بتفريغ هذه الرسالة الصوتية إلى نص عربي مكتوب، دون أي إضافات أو تعليقات. فقط النص:", uploaded_file]
+            contents=[
+                "قم بتفريغ هذه الرسالة الصوتية إلى نص عربي مكتوب، دون أي إضافات. فقط النص:",
+                audio_part
+            ]
         )
         
         transcribed_text = response.text.strip()
-        
-        # 5. حذف الملف المؤقت
-        os.remove(voice_path)
-        
-        # 6. إرسال النص المكتوب للمريض (لتأكيد ما قاله)
         bot.reply_to(message, f"🗣️ سمعتك تقول: \"{transcribed_text}\"\n\nجاري معالجة طلبك...")
         
-        # 7. تمرير النص المكتوب إلى دالة المحادثة الأصلية
-        # ننشئ رسالة وهمية تحمل النص المكتوب ونمررها للمحرك الرئيسي
         message.text = transcribed_text
         handle_message(message)
 
     except Exception as e:
         bot.reply_to(message, "عذراً، لم أتمكن من فهم الرسالة الصوتية. يرجى كتابة طلبك نصاً.")
-        print(f"خطأ في الصوت: {e}")
 
 # ==========================================
-# 8. المحرك الرئيسي (للمرضى)
+# 8. المحرك الرئيسي (تم إصلاح الأخطاء)
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
@@ -183,20 +173,23 @@ def handle_message(message):
 
     state = user_states[user_id]
 
+    # الترحيب الأول
     if state["step"] == "start":
         slots_text = "\n".join(available) 
-        bot.reply_to(message, f"أهلاً بك في عيادة الأسنان! 🦷\nالأوقات المتاحة اليوم:\n\n{slots_text}\n\nيرجى اختيار وقت وإرساله (مثال: 7:00)، وتزويدنا باسمك ورقم هاتفك.")
+        bot.reply_to(message, f"أهلاً بك في عيادة الأسنان! 🦷\nالأوقات المتاحة اليوم:\n\n{slots_text}\n\nيرجى اختيار وقت وإرساله، وتزويدنا باسمك ورقم هاتفك.")
         state["step"] = "waiting_all"
         return
 
     if state["step"] == "waiting_all":
         time_selected_now = False
 
+        # 1. استخراج رقم الهاتف (7 أرقام متتالية)
         if not state["phone"] and re.search(r'\d{7,}', text):
             phone_match = re.search(r'\d{7,}', text)
             state["phone"] = phone_match.group()
             text = text.replace(state["phone"], "").strip() 
 
+        # 2. استخراج الوقت
         if not state["time"]:
             if text.isdigit() and len(text) <= 2:
                 matched_slot = f"{text}:00"
@@ -215,10 +208,15 @@ def handle_message(message):
                         text = text.replace(slot, "").replace(slot.replace(":", "."), "").strip()
                         break
 
-        if not state["name"] and len(text) > 2:
-            if text not in ["مرحبا", "الو", "اهلا", "أهلا", "بدي احجز"]:
-                state["name"] = text
+        # 3. استخراج الاسم (شرط جديد: يجب ألا يحتوي على أرقام إطلاقاً)
+        if not state["name"] and len(text) > 1:
+            # تنظيف النص من كلمات الترحيب
+            clean_text = text.replace("اسمي", "").replace("أنا", "").replace("مرحبا", "").replace("أهلاً", "").replace("الو", "").strip()
+            # التأكد أن النص المتبقي لا يحتوي على أرقام (وإلا فهو ليس اسماً)
+            if len(clean_text) > 1 and not re.search(r'\d', clean_text):
+                state["name"] = clean_text
 
+        # 4. إتمام الحجز
         if state["name"] and state["phone"] and state["time"]:
             slot_time = state["time"]
             db[slot_time] = {"patient": state["name"], "phone": state["phone"], "chat_id": user_id, "reminded": False}
@@ -238,6 +236,7 @@ def handle_message(message):
             del user_states[user_id]
             return
 
+        # طلب الناقص
         missing = []
         if not state["name"]: missing.append("الاسم")
         if not state["phone"]: missing.append("رقم الهاتف")
@@ -261,7 +260,7 @@ def handle_message(message):
         bot.reply_to(message, reply)
 
 # ==========================================
-# 9. التفاعل مع أزرار الطبيب
+# 9. التفاعل مع أزرار الطبيب (تم إصلاح اختفاء الرسالة)
 # ==========================================
 @bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
@@ -273,16 +272,23 @@ def callback_handler(call):
     db = load_db()
 
     if action == "confirm":
+        # إرسال رسالة للمريض
         bot.send_message(patient_id, f"✅ تم تأكيد موعدك من قبل الطبيب للساعة {slot_time}. ننتظرك!")
-        bot.edit_message_text(f"✅ تم تأكيد موعد المريض للساعة {slot_time}.", call.message.chat.id, call.message.message_id)
+        
+        # إرسال رسالة جديدة للطبيب (بدلاً من مسح الرسالة الأصلية)
+        bot.send_message(call.message.chat.id, f"✅ [تم التأكيد] موعد المريض صاحب الحساب {patient_id} للساعة {slot_time}.")
         
     elif action == "cancel":
+        # حذف الموعد
         if slot_time in db:
             del db[slot_time]
             save_db(db)
         
+        # إبلاغ المريض
         bot.send_message(patient_id, f"❌ عذراً، تم إلغاء موعدك للساعة {slot_time} من قبل الطبيب. يرجى مراسلتنا لاختيار وقت آخر.")
-        bot.edit_message_text(f"❌ تم إلغاء الموعد للساعة {slot_time}، وتحرير الوقت للمرضى الآخرين.", call.message.chat.id, call.message.message_id)
+        
+        # إرسال رسالة جديدة للطبيب
+        bot.send_message(call.message.chat.id, f"❌ [تم الإلغاء] موعد المريض صاحب الحساب {patient_id} للساعة {slot_time}. تم تحرير الوقت.")
 
 # ==========================================
 # 10. التشغيل الرئيسي
@@ -297,5 +303,4 @@ while True:
     try:
         bot.infinity_polling(timeout=5, long_polling_timeout=3, skip_pending=True)
     except Exception as e:
-        print(f"انقطع الاتصال... إعادة المحاولة")
         time.sleep(3)

@@ -65,7 +65,7 @@ def save_db(data):
         json.dump(data, f, ensure_ascii=False, indent=4)
 
 # ==========================================
-# 5. ميزة التذكير التلقائي
+# 5. التذكير التلقائي
 # ==========================================
 def reminder_loop():
     while True:
@@ -76,9 +76,7 @@ def reminder_loop():
             updated = False
             
             for slot, data in db.items():
-                if data.get("reminded", False):
-                    continue
-                
+                if data.get("reminded", False): continue
                 hour, minute = map(int, slot.split(':'))
                 appointment_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
                 diff_minutes = (appointment_time - now).total_seconds() / 60
@@ -88,12 +86,10 @@ def reminder_loop():
                         bot.send_message(data['chat_id'], f"⏰ تذكير: موعدك في عيادة الأسنان بعد ساعة (الساعة {slot}). ننتظرك!")
                         db[slot]['reminded'] = True
                         updated = True
-                    except Exception as e:
+                    except Exception:
                         pass
-                        
-            if updated:
-                save_db(db)
-        except Exception as e:
+            if updated: save_db(db)
+        except Exception:
             pass
         time.sleep(300) 
 
@@ -109,55 +105,50 @@ def reset_schedule(message):
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 7. دالة معالجة الرسائل الصوتية
+# 7. معالجة الصوت (محاولة أخيرة)
 # ==========================================
 @bot.message_handler(content_types=['voice'])
 def handle_voice(message):
     user_id = message.chat.id
-    if str(user_id) == str(DOCTOR_CHAT_ID):
-        return
+    if str(user_id) == str(DOCTOR_CHAT_ID): return
 
     bot.send_chat_action(user_id, 'typing')
-    bot.reply_to(message, "🎤 جاري الاستماع لرسالتك الصوتية...")
+    msg = bot.reply_to(message, "🎤 جاري الاستماع...")
 
     try:
         file_info = bot.get_file(message.voice.file_id)
         downloaded_file = bot.download_file(file_info.file_path)
         
-        audio_part = genai_types.Part.from_bytes(
-            data=downloaded_file,
-            mime_type='audio/ogg'
-        )
-        
+        # استخدام الموديل الأحدث للصوت
         response = client.models.generate_content(
-            model='gemini-1.5-flash',
+            model='gemini-2.0-flash',
             contents=[
-                "قم بتفريغ هذه الرسالة الصوتية إلى نص عربي مكتوب، دون أي إضافات. فقط النص:",
-                audio_part
+                "قم بتفريغ هذه الرسالة الصوتية إلى نص عربي مكتوب فقط:",
+                genai_types.Part.from_bytes(data=downloaded_file, mime_type='audio/ogg')
             ]
         )
         
         transcribed_text = response.text.strip()
-        bot.reply_to(message, f"🗣️ سمعتك تقول: \"{transcribed_text}\"\n\nجاري معالجة طلبك...")
+        bot.edit_message_text(f"🗣️ سمعتك تقول: \"{transcribed_text}\"\n\nجاري المعالجة...", chat_id=user_id, message_id=msg.message_id)
         
+        # تمرير النص للدالة النصية
         message.text = transcribed_text
         handle_message(message)
 
     except Exception as e:
-        bot.reply_to(message, "عذراً، لم أتمكن من فهم الرسالة الصوتية. يرجى كتابة طلبك نصاً.")
+        bot.edit_message_text("❌ عذراً، خدمة تفريغ الصوت مشغولة حالياً (خطأ من جوجل). يرجى كتابة طلبك نصاً.", chat_id=user_id, message_id=msg.message_id)
 
 # ==========================================
-# 8. المحرك الرئيسي (تم إصلاح الأخطاء)
+# 8. المحرك الرئيسي (خطوة بخطوة - صارم جداً)
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
     user_id = message.chat.id
-    
-    if str(user_id) == str(DOCTOR_CHAT_ID):
-        return
+    if str(user_id) == str(DOCTOR_CHAT_ID): return
 
     text = message.text.strip()
     
+    # فحص ساعات العمل
     syria_tz = timezone(timedelta(hours=3))
     now = datetime.now(syria_tz)
     if now.hour < 16 or now.hour >= 21:
@@ -169,98 +160,74 @@ def handle_message(message):
     available = [slot for slot in ALL_SLOTS if slot not in db]
     
     if user_id not in user_states:
-        user_states[user_id] = {"name": None, "phone": None, "time": None, "step": "start"}
+        user_states[user_id] = {"name": None, "phone": None, "time": None, "step": "ask_time"}
 
     state = user_states[user_id]
 
-    # الترحيب الأول
-    if state["step"] == "start":
+    # الخطوة 1: طلب الوقت
+    if state["step"] == "ask_time":
         slots_text = "\n".join(available) 
-        bot.reply_to(message, f"أهلاً بك في عيادة الأسنان! 🦷\nالأوقات المتاحة اليوم:\n\n{slots_text}\n\nيرجى اختيار وقت وإرساله، وتزويدنا باسمك ورقم هاتفك.")
-        state["step"] = "waiting_all"
+        bot.reply_to(message, f"أهلاً بك! 🦷\nيرجى إرسال الوقت الذي يناسبك من القائمة:\n\n{slots_text}")
+        state["step"] = "check_time"
         return
 
-    if state["step"] == "waiting_all":
-        time_selected_now = False
-
-        # 1. استخراج رقم الهاتف (7 أرقام متتالية)
-        if not state["phone"] and re.search(r'\d{7,}', text):
-            phone_match = re.search(r'\d{7,}', text)
-            state["phone"] = phone_match.group()
-            text = text.replace(state["phone"], "").strip() 
-
-        # 2. استخراج الوقت
-        if not state["time"]:
-            if text.isdigit() and len(text) <= 2:
-                matched_slot = f"{text}:00"
-                if matched_slot in available:
-                    state["time"] = matched_slot
-                    time_selected_now = True
-                    text = "" 
-                else:
-                    bot.reply_to(message, f"عذراً، الساعة {matched_slot} محجوزة بالفعل.\n\nالأوقات المتاحة:\n" + "\n".join(available) + "\n\nيرجى اختيار وقت آخر.")
-                    return 
+    # الخطوة 2: التحقق من الوقت
+    if state["step"] == "check_time":
+        if text.isdigit() and len(text) <= 2:
+            matched_slot = f"{text}:00"
+            if matched_slot in available:
+                state["time"] = matched_slot
+                state["step"] = "ask_name"
+                bot.reply_to(message, f"ممتاز، اخترت {matched_slot}. الآن يرجى إرسال **اسمك** فقط:")
             else:
-                for slot in available:
-                    if slot in text or slot.replace(":", ".") in text:
-                        state["time"] = slot
-                        time_selected_now = True
-                        text = text.replace(slot, "").replace(slot.replace(":", "."), "").strip()
-                        break
-
-        # 3. استخراج الاسم (شرط جديد: يجب ألا يحتوي على أرقام إطلاقاً)
-        if not state["name"] and len(text) > 1:
-            # تنظيف النص من كلمات الترحيب
-            clean_text = text.replace("اسمي", "").replace("أنا", "").replace("مرحبا", "").replace("أهلاً", "").replace("الو", "").strip()
-            # التأكد أن النص المتبقي لا يحتوي على أرقام (وإلا فهو ليس اسماً)
-            if len(clean_text) > 1 and not re.search(r'\d', clean_text):
-                state["name"] = clean_text
-
-        # 4. إتمام الحجز
-        if state["name"] and state["phone"] and state["time"]:
-            slot_time = state["time"]
-            db[slot_time] = {"patient": state["name"], "phone": state["phone"], "chat_id": user_id, "reminded": False}
-            save_db(db)
-            
-            alert = f"🔔 طلب حجز جديد!\nالاسم: {state['name']}\nالهاتف: {state['phone']}\nالوقت: {slot_time}"
-            
-            markup = types.InlineKeyboardMarkup()
-            btn_confirm = types.InlineKeyboardButton("✅ تأكيد الموعد", callback_data=f"confirm_{slot_time}_{user_id}")
-            btn_cancel = types.InlineKeyboardButton("❌ إلغاء الموعد", callback_data=f"cancel_{slot_time}_{user_id}")
-            markup.add(btn_confirm, btn_cancel)
-            
-            bot.send_message(DOCTOR_CHAT_ID, alert, reply_markup=markup)
-            
-            bot.reply_to(message, f"✅ شكراً لك {state['name']}!\nتم تسجيل حجزك مؤقتاً في الساعة {slot_time}.\nبانتظار تأكيد الطبيب.")
-            
-            del user_states[user_id]
-            return
-
-        # طلب الناقص
-        missing = []
-        if not state["name"]: missing.append("الاسم")
-        if not state["phone"]: missing.append("رقم الهاتف")
-        if not state["time"]: missing.append("الوقت")
-        
-        reply = ""
-        if time_selected_now:
-            reply = f"ممتاز! لقد اخترت الساعة {state['time']}. "
-        elif state["name"]:
-            reply = f"أهلاً {state['name']}. "
+                bot.reply_to(message, f"عذراً، الساعة {matched_slot} غير متاحة.\nاختر من:\n" + "\n".join(available))
+        elif text in available:
+            state["time"] = text
+            state["step"] = "ask_name"
+            bot.reply_to(message, f"ممتاز، اخترت {text}. الآن يرجى إرسال **اسمك** فقط:")
         else:
-            reply = "شكراً لك. "
+            bot.reply_to(message, "الرجاء إرسال الوقت بالصيغة الصحيحة (مثال: 7 أو 7:00) من القائمة.")
+        return
 
-        if missing:
-            reply += f"لإتمام الحجز، ما زلنا بحاجة إلى: {'، '.join(missing)}."
+    # الخطوة 3: التحقق من الاسم
+    if state["step"] == "ask_name":
+        # رفض الأرقام كأسماء
+        if re.search(r'\d', text) or len(text) < 2:
+            bot.reply_to(message, "الرجاء إرسال اسم صحيح (بدون أرقام).")
+            return
+        state["name"] = text
+        state["step"] = "ask_phone"
+        bot.reply_to(message, f"أهلاً {state['name']}. الآن يرجى إرسال **رقم هاتفك** (7 أرقام على الأقل):")
+        return
+
+    # الخطوة 4: التحقق من الهاتف وإتمام الحجز
+    if state["step"] == "ask_phone":
+        if not re.search(r'\d{7,}', text):
+            bot.reply_to(message, "الرجاء إرسال رقم هاتف صحيح (7 أرقام على الأقل).")
+            return
+            
+        state["phone"] = re.search(r'\d{7,}', text).group()
+        slot_time = state["time"]
         
-        if not state["time"]:
-            slots_text = "\n".join(available)
-            reply += f"\n\nالأوقات المتاحة:\n{slots_text}"
-
-        bot.reply_to(message, reply)
+        # حفظ الحجز
+        db[slot_time] = {"patient": state["name"], "phone": state["phone"], "chat_id": user_id, "reminded": False}
+        save_db(db)
+        
+        # إشعار الطبيب
+        alert = f"🔔 طلب حجز جديد!\nالاسم: {state['name']}\nالهاتف: {state['phone']}\nالوقت: {slot_time}"
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("✅ تأكيد", callback_data=f"confirm_{slot_time}_{user_id}"), 
+                   types.InlineKeyboardButton("❌ إلغاء", callback_data=f"cancel_{slot_time}_{user_id}"))
+        bot.send_message(DOCTOR_CHAT_ID, alert, reply_markup=markup)
+        
+        # تأكيد للمريض
+        bot.reply_to(message, f"✅ شكراً {state['name']}!\nتم تسجيل حجزك في {slot_time}.\nبانتظار تأكيد الطبيب.")
+        
+        del user_states[user_id]
+        return
 
 # ==========================================
-# 9. التفاعل مع أزرار الطبيب (تم إصلاح اختفاء الرسالة)
+# 9. التفاعل مع أزرار الطبيب
 # ==========================================
 @bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
@@ -272,23 +239,15 @@ def callback_handler(call):
     db = load_db()
 
     if action == "confirm":
-        # إرسال رسالة للمريض
         bot.send_message(patient_id, f"✅ تم تأكيد موعدك من قبل الطبيب للساعة {slot_time}. ننتظرك!")
-        
-        # إرسال رسالة جديدة للطبيب (بدلاً من مسح الرسالة الأصلية)
-        bot.send_message(call.message.chat.id, f"✅ [تم التأكيد] موعد المريض صاحب الحساب {patient_id} للساعة {slot_time}.")
+        bot.send_message(call.message.chat.id, f"✅ [تم التأكيد] المريض {patient_id} للساعة {slot_time}.")
         
     elif action == "cancel":
-        # حذف الموعد
         if slot_time in db:
             del db[slot_time]
             save_db(db)
-        
-        # إبلاغ المريض
-        bot.send_message(patient_id, f"❌ عذراً، تم إلغاء موعدك للساعة {slot_time} من قبل الطبيب. يرجى مراسلتنا لاختيار وقت آخر.")
-        
-        # إرسال رسالة جديدة للطبيب
-        bot.send_message(call.message.chat.id, f"❌ [تم الإلغاء] موعد المريض صاحب الحساب {patient_id} للساعة {slot_time}. تم تحرير الوقت.")
+        bot.send_message(patient_id, f"❌ عذراً، تم إلغاء موعدك للساعة {slot_time}. يرجى مراسلتنا لاختيار وقت آخر.")
+        bot.send_message(call.message.chat.id, f"❌ [تم الإلغاء] المريض {patient_id} للساعة {slot_time}. تم تحرير الوقت.")
 
 # ==========================================
 # 10. التشغيل الرئيسي
@@ -302,5 +261,5 @@ threading.Thread(target=reminder_loop, daemon=True).start()
 while True:
     try:
         bot.infinity_polling(timeout=5, long_polling_timeout=3, skip_pending=True)
-    except Exception as e:
+    except Exception:
         time.sleep(3)

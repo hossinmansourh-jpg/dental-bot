@@ -64,30 +64,24 @@ def save_db(data):
         json.dump(data, f, ensure_ascii=False, indent=4)
 
 # ==========================================
-# 5. ميزة التذكير التلقائي (الخيط الخلفي)
+# 5. ميزة التذكير التلقائي
 # ==========================================
 def reminder_loop():
     while True:
         try:
             syria_tz = timezone(timedelta(hours=3))
             now = datetime.now(syria_tz)
-            
             db = load_db()
             updated = False
             
             for slot, data in db.items():
-                # تخطي إذا كان قد تم التذكير مسبقاً
                 if data.get("reminded", False):
                     continue
                 
-                # تحويل الوقت المحفوظ (مثل 7:00) إلى كائن تاريخ
                 hour, minute = map(int, slot.split(':'))
                 appointment_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                
-                # حساب الفرق بالدقائق
                 diff_minutes = (appointment_time - now).total_seconds() / 60
                 
-                # إذا كان الموعد سيحين خلال ساعة (بين 55 و 60 دقيقة)
                 if 55 <= diff_minutes <= 60:
                     try:
                         bot.send_message(data['chat_id'], f"⏰ تذكير: موعدك في عيادة الأسنان بعد ساعة (الساعة {slot}). ننتظرك!")
@@ -98,11 +92,9 @@ def reminder_loop():
                         
             if updated:
                 save_db(db)
-                
         except Exception as e:
             print(f"خطأ في التذكير: {e}")
-            
-        time.sleep(300) # يفحص كل 5 دقائق
+        time.sleep(300) 
 
 # ==========================================
 # 6. أوامر الطبيب
@@ -116,7 +108,56 @@ def reset_schedule(message):
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 7. المحرك الرئيسي (للمرضى)
+# 7. دالة معالجة الرسائل الصوتية (جديدة)
+# ==========================================
+@bot.message_handler(content_types=['voice'])
+def handle_voice(message):
+    user_id = message.chat.id
+    if str(user_id) == str(DOCTOR_CHAT_ID):
+        return
+
+    bot.send_chat_action(user_id, 'typing')
+    bot.reply_to(message, "🎤 جاري الاستماع لرسالتك الصوتية...")
+
+    try:
+        # 1. تحميل الملف الصوتي من تيليغرام
+        file_info = bot.get_file(message.voice.file_id)
+        downloaded_file = bot.download_file(file_info.file_path)
+        
+        # 2. حفظ الملف مؤقتاً
+        voice_path = f"voice_{user_id}.ogg"
+        with open(voice_path, 'wb') as new_file:
+            new_file.write(downloaded_file)
+
+        # 3. رفع الملف إلى جوجل لتحويله إلى نص
+        # ملاحظة: المكتبة الجديدة genai تدعم رفع الملفات
+        uploaded_file = client.files.upload(file=voice_path)
+        
+        # 4. طلب من جوجل تفريغ النص
+        response = client.models.generate_content(
+            model='gemini-1.5-flash',
+            contents=["قم بتفريغ هذه الرسالة الصوتية إلى نص عربي مكتوب، دون أي إضافات أو تعليقات. فقط النص:", uploaded_file]
+        )
+        
+        transcribed_text = response.text.strip()
+        
+        # 5. حذف الملف المؤقت
+        os.remove(voice_path)
+        
+        # 6. إرسال النص المكتوب للمريض (لتأكيد ما قاله)
+        bot.reply_to(message, f"🗣️ سمعتك تقول: \"{transcribed_text}\"\n\nجاري معالجة طلبك...")
+        
+        # 7. تمرير النص المكتوب إلى دالة المحادثة الأصلية
+        # ننشئ رسالة وهمية تحمل النص المكتوب ونمررها للمحرك الرئيسي
+        message.text = transcribed_text
+        handle_message(message)
+
+    except Exception as e:
+        bot.reply_to(message, "عذراً، لم أتمكن من فهم الرسالة الصوتية. يرجى كتابة طلبك نصاً.")
+        print(f"خطأ في الصوت: {e}")
+
+# ==========================================
+# 8. المحرك الرئيسي (للمرضى)
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
@@ -127,7 +168,6 @@ def handle_message(message):
 
     text = message.text.strip()
     
-    # فحص ساعات العمل
     syria_tz = timezone(timedelta(hours=3))
     now = datetime.now(syria_tz)
     if now.hour < 16 or now.hour >= 21:
@@ -221,7 +261,7 @@ def handle_message(message):
         bot.reply_to(message, reply)
 
 # ==========================================
-# 8. التفاعل مع أزرار الطبيب
+# 9. التفاعل مع أزرار الطبيب
 # ==========================================
 @bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
@@ -245,18 +285,14 @@ def callback_handler(call):
         bot.edit_message_text(f"❌ تم إلغاء الموعد للساعة {slot_time}، وتحرير الوقت للمرضى الآخرين.", call.message.chat.id, call.message.message_id)
 
 # ==========================================
-# 9. التشغيل الرئيسي
+# 10. التشغيل الرئيسي
 # ==========================================
 print("البوت يعمل الآن...")
 
-# تشغيل الإيقاظ الذاتي
 threading.Thread(target=keep_alive, daemon=True).start()
-# تشغيل Flask
 threading.Thread(target=run_flask, daemon=True).start()
-# تشغيل ميزة التذكير التلقائي
 threading.Thread(target=reminder_loop, daemon=True).start()
 
-# تشغيل البوت
 while True:
     try:
         bot.infinity_polling(timeout=5, long_polling_timeout=3, skip_pending=True)

@@ -10,6 +10,7 @@ import requests
 from flask import Flask
 from datetime import datetime, timezone, timedelta
 import re
+from groq import Groq
 
 # ==========================================
 # 1. إعداد Flask
@@ -42,8 +43,10 @@ def keep_alive():
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 DOCTOR_CHAT_ID = os.environ.get("DOCTOR_CHAT_ID")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY") # مفتاح Groq الجديد
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+groq_client = Groq(api_key=GROQ_API_KEY)
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
 DB_FILE = "appointments.json"
@@ -105,7 +108,7 @@ def reset_schedule(message):
         bot.reply_to(message, "عذراً، هذا الأمر مخصص للطبيب فقط.")
 
 # ==========================================
-# 7. معالجة الصوت (محاولة أخيرة)
+# 7. معالجة الصوت (باستخدام Groq - مضمون 100%)
 # ==========================================
 @bot.message_handler(content_types=['voice'])
 def handle_voice(message):
@@ -119,27 +122,33 @@ def handle_voice(message):
         file_info = bot.get_file(message.voice.file_id)
         downloaded_file = bot.download_file(file_info.file_path)
         
-        # استخدام الموديل الأحدث للصوت
-        response = client.models.generate_content(
-            model='gemini-2.0-flash',
-            contents=[
-                "قم بتفريغ هذه الرسالة الصوتية إلى نص عربي مكتوب فقط:",
-                genai_types.Part.from_bytes(data=downloaded_file, mime_type='audio/ogg')
-            ]
-        )
+        # حفظ الملف مؤقتاً لتمريره لـ Groq
+        temp_file = f"temp_{user_id}.ogg"
+        with open(temp_file, "wb") as f:
+            f.write(downloaded_file)
+
+        # استخدام Whisper من Groq
+        with open(temp_file, "rb") as file:
+            transcription = groq_client.audio.transcriptions.create(
+                file=(temp_file, file.read()),
+                model="whisper-large-v3",
+                language="ar",
+            )
         
-        transcribed_text = response.text.strip()
+        transcribed_text = transcription.text.strip()
+        os.remove(temp_file) # مسح الملف المؤقت
+        
         bot.edit_message_text(f"🗣️ سمعتك تقول: \"{transcribed_text}\"\n\nجاري المعالجة...", chat_id=user_id, message_id=msg.message_id)
         
-        # تمرير النص للدالة النصية
         message.text = transcribed_text
         handle_message(message)
 
     except Exception as e:
-        bot.edit_message_text("❌ عذراً، خدمة تفريغ الصوت مشغولة حالياً (خطأ من جوجل). يرجى كتابة طلبك نصاً.", chat_id=user_id, message_id=msg.message_id)
+        bot.edit_message_text("❌ عذراً، لم أتمكن من فهم الصوت. تأكد من وضوحه أو اكتب نصاً.", chat_id=user_id, message_id=msg.message_id)
+        print(f"خطأ Groq: {e}")
 
 # ==========================================
-# 8. المحرك الرئيسي (خطوة بخطوة - صارم جداً)
+# 8. المحرك الرئيسي (خطوة بخطوة)
 # ==========================================
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
@@ -148,7 +157,6 @@ def handle_message(message):
 
     text = message.text.strip()
     
-    # فحص ساعات العمل
     syria_tz = timezone(timedelta(hours=3))
     now = datetime.now(syria_tz)
     if now.hour < 16 or now.hour >= 21:
@@ -171,27 +179,29 @@ def handle_message(message):
         state["step"] = "check_time"
         return
 
-    # الخطوة 2: التحقق من الوقت
+    # الخطوة 2: التحقق من الوقت (تم إصلاح النقطة)
     if state["step"] == "check_time":
-        if text.isdigit() and len(text) <= 2:
-            matched_slot = f"{text}:00"
+        # تحويل الفاصلة والنقطة إلى نقطتين رأسيتين
+        clean_text = text.replace(".", ":").replace(",", ":").replace(" ", "")
+        
+        if clean_text.isdigit() and len(clean_text) <= 2:
+            matched_slot = f"{clean_text}:00"
             if matched_slot in available:
                 state["time"] = matched_slot
                 state["step"] = "ask_name"
                 bot.reply_to(message, f"ممتاز، اخترت {matched_slot}. الآن يرجى إرسال **اسمك** فقط:")
             else:
                 bot.reply_to(message, f"عذراً، الساعة {matched_slot} غير متاحة.\nاختر من:\n" + "\n".join(available))
-        elif text in available:
-            state["time"] = text
+        elif clean_text in available:
+            state["time"] = clean_text
             state["step"] = "ask_name"
-            bot.reply_to(message, f"ممتاز، اخترت {text}. الآن يرجى إرسال **اسمك** فقط:")
+            bot.reply_to(message, f"ممتاز، اخترت {clean_text}. الآن يرجى إرسال **اسمك** فقط:")
         else:
             bot.reply_to(message, "الرجاء إرسال الوقت بالصيغة الصحيحة (مثال: 7 أو 7:00) من القائمة.")
         return
 
     # الخطوة 3: التحقق من الاسم
     if state["step"] == "ask_name":
-        # رفض الأرقام كأسماء
         if re.search(r'\d', text) or len(text) < 2:
             bot.reply_to(message, "الرجاء إرسال اسم صحيح (بدون أرقام).")
             return
@@ -209,18 +219,15 @@ def handle_message(message):
         state["phone"] = re.search(r'\d{7,}', text).group()
         slot_time = state["time"]
         
-        # حفظ الحجز
         db[slot_time] = {"patient": state["name"], "phone": state["phone"], "chat_id": user_id, "reminded": False}
         save_db(db)
         
-        # إشعار الطبيب
         alert = f"🔔 طلب حجز جديد!\nالاسم: {state['name']}\nالهاتف: {state['phone']}\nالوقت: {slot_time}"
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton("✅ تأكيد", callback_data=f"confirm_{slot_time}_{user_id}"), 
                    types.InlineKeyboardButton("❌ إلغاء", callback_data=f"cancel_{slot_time}_{user_id}"))
         bot.send_message(DOCTOR_CHAT_ID, alert, reply_markup=markup)
         
-        # تأكيد للمريض
         bot.reply_to(message, f"✅ شكراً {state['name']}!\nتم تسجيل حجزك في {slot_time}.\nبانتظار تأكيد الطبيب.")
         
         del user_states[user_id]
